@@ -8,10 +8,32 @@
  */
 import { existsSync } from "node:fs";
 import { execa } from "execa";
+import { isBinaryMissing, missingBinaryMessage, tailStderr } from "./binaries.js";
 import type { TranscodeOptions, VideoInfo } from "./types.js";
 import { MediaError, replaceExt } from "./types.js";
 
 const MS_PER_SECOND = 1000;
+
+/**
+ * 拼装 ffmpeg 失败消息。
+ *
+ * 关键区分：`exitCode === undefined` 表示进程根本没起来（二进制缺失 / 不在 PATH），
+ * 而不是「ffmpeg 运行后报错」。两者处理方式完全不同，消息必须能直接指向原因，
+ * 否则现场只看到 `exit ?` 无从下手。
+ */
+function describeFfmpegFailure(
+    prefix: string,
+    input: string,
+    exitCode: number | undefined,
+    stderr: string | undefined,
+): string {
+    if (isBinaryMissing(exitCode)) {
+        return `${missingBinaryMessage("ffmpeg")}（${prefix}: ${input}）`;
+    }
+    const detail = tailStderr(stderr);
+    const suffix = detail === "" ? "" : `；stderr: ${detail}`;
+    return `${prefix}: ${input}（exit ${exitCode}）${suffix}`;
+}
 
 /** ffprobe JSON 输出的解析形状。 */
 interface FfprobeParse {
@@ -89,16 +111,18 @@ export async function transcodeVideo(input: string, opts: TranscodeOptions = {})
     args.push("-c:v", "libx264", "-preset", "fast", output);
 
     let exitCode: number | undefined;
+    let stderr: string | undefined;
     try {
         const result = await execa("ffmpeg", args, { reject: false });
         exitCode = result.exitCode;
+        stderr = result.stderr;
     } catch (err) {
         throw new MediaError(`ffmpeg 不可用或转码失败: ${input}`, { cause: err });
     }
     // exitCode 校验（2026-09-08 T6 加固）：reject:false 不抛非零退出，此前
     // 失败也返回 output 路径（文件不存在）——调用方拿到幽灵路径
     if (exitCode !== 0 || !existsSync(output)) {
-        throw new MediaError(`ffmpeg 转码失败: ${input}（exit ${exitCode ?? "?"}）`);
+        throw new MediaError(describeFfmpegFailure("ffmpeg 转码失败", input, exitCode, stderr));
     }
     return output;
 }
@@ -113,7 +137,16 @@ export async function getVideoInfo(input: string): Promise<VideoInfo> {
             { reject: false },
         );
         if (result.exitCode !== 0) {
-            throw new MediaError(`ffprobe 读取失败: ${input}（exit ${result.exitCode}）`);
+            if (isBinaryMissing(result.exitCode)) {
+                throw new MediaError(
+                    `${missingBinaryMessage("ffprobe")}（读取视频信息: ${input}）`,
+                );
+            }
+            throw new MediaError(
+                `ffprobe 读取失败: ${input}（exit ${result.exitCode}）${
+                    tailStderr(result.stderr) === "" ? "" : `；stderr: ${tailStderr(result.stderr)}`
+                }`,
+            );
         }
         const parsedJson: unknown = JSON.parse(result.stdout);
         const info = parseFfprobe(parsedJson);
@@ -161,14 +194,16 @@ export async function extractVideoFrame(input: string, outputPath: string): Prom
         outputPath,
     ];
     let exitCode: number | undefined;
+    let stderr: string | undefined;
     try {
         const result = await execa("ffmpeg", args, { reject: false });
         exitCode = result.exitCode;
+        stderr = result.stderr;
     } catch (err) {
         throw new MediaError(`ffmpeg 不可用或抽帧失败: ${input}`, { cause: err });
     }
     if (exitCode !== 0 || !existsSync(outputPath)) {
-        throw new MediaError(`ffmpeg 抽帧失败: ${input}（exit ${exitCode ?? "?"}）`);
+        throw new MediaError(describeFfmpegFailure("ffmpeg 抽帧失败", input, exitCode, stderr));
     }
     return outputPath;
 }

@@ -15,6 +15,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { execa } from "execa";
 import { decode, encode, getDuration, getWavFileInfo, isSilk, isWav } from "silk-wasm";
+import { isBinaryMissing, missingBinaryMessage, tailStderr } from "./binaries.js";
 import type { AudioInfo, DecodedAudio } from "./types.js";
 import { MediaError, replaceExt } from "./types.js";
 
@@ -172,8 +173,14 @@ async function normalizeToPcm(input: string): Promise<Uint8Array> {
             { reject: false },
         );
         if (result.exitCode !== 0) {
+            if (isBinaryMissing(result.exitCode)) {
+                throw new MediaError(`${missingBinaryMessage("ffmpeg")}（音频归一化: ${input}）`);
+            }
+            const detail = tailStderr(result.stderr);
             throw new MediaError(
-                `ffmpeg 音频归一化失败: ${input}（exit ${result.exitCode ?? "spawn failed"}）`,
+                `ffmpeg 音频归一化失败: ${input}（exit ${result.exitCode}）${
+                    detail === "" ? "" : `；stderr: ${detail}`
+                }`,
             );
         }
         return new Uint8Array(await readFile(tmpPath));
